@@ -1,0 +1,511 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\hyphenation{op-tical net-works semi-conduc-tor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,calc,arrows.meta}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tabularx}
+
+\definecolor{navy}{RGB}{30,58,138}
+\definecolor{tealc}{RGB}{15,118,110}
+\definecolor{amberc}{RGB}{180,83,9}
+\definecolor{redc}{RGB}{220,38,38}
+\definecolor{slatec}{RGB}{71,85,105}
+\definecolor{lightbg}{RGB}{248,250,252}
+
+\begin{document}
+
+\title{Behavioral Detection of Covert SSH Tunneling and Dynamic Port Forwarding in Segmented Networks}
+
+\author{
+\begin{tabular}{c@{\hspace{1cm}}c}
+
+\parbox[t]{0.42\textwidth}{
+\centering
+Nihal Jain\\
+\textit{Nitte (Deemed to be University),}\\
+\textit{NMAM Institute of Technology (NMAMIT),}\\
+\textit{Department of Cyber Security,}\\
+Nitte, 574110,\\
+Karnataka, India\\
+18775nihaljain@gmail.com
+}
+&
+\parbox[t]{0.42\textwidth}{
+\centering
+Madhushree\\
+\textit{Nitte (Deemed to be University),}\\
+\textit{NMAM Institute of Technology (NMAMIT),}\\
+\textit{Department of Cyber Security,}\\
+Nitte, 574110,\\
+Karnataka, India\\
+madhushree.shettigar@nitte.edu.in
+}
+
+\\[0.8cm]
+
+\multicolumn{2}{c}{
+\parbox{0.65\textwidth}{
+\centering
+Vijaya Padmanabha\\
+\textit{Department of Mathematics and Computer Science}\\
+\textit{Modern College of Business and Science}\\
+Bowshar, Muscat\\
+Sultanate of Oman\\
+Vijaya.Padmanabha@mcbs.edu.om
+}
+}
+
+\end{tabular}
+}
+
+\maketitle
+
+\begin{abstract}
+Secure Shell (SSH) is the standard protocol for encrypted remote system administration across segmented enterprise networks. Beyond interactive terminal access, the SSH connection protocol supports native TCP port forwarding and dynamic SOCKS5 proxying, allowing arbitrary internal or external traffic to be multiplexed inside a single encrypted TCP stream. Because payload inspection is defeated by strong symmetric encryption, firewalls and signature-based intrusion detection systems frequently fail to distinguish legitimate administrative sessions from covert tunneling. This paper presents a behavioral and rule-based detection framework that separates legitimate SSH operations from covert local (\texttt{-L}), remote (\texttt{-R}), and dynamic (\texttt{-D}) port forwarding using transport-layer metadata. Using an isolated virtualized network testbed, we evaluate five controlled traffic profiles across active payload length distributions, mean inter-arrival time (IAT), sub-10~ms burst ratio, and bidirectional byte asymmetry. We combine custom Snort~3 inspection rules with a session-level behavioral flow classifier, showing that wire-level packet-rate rules alone generate false positives on bulk file transfers (83 alerts on \texttt{scp}) while missing all three covert tunnel profiles (0 alerts), whereas the hybrid classifier detects all three tunnel modes with zero false positives across the evaluated testbed captures.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Secure Shell (SSH), covert tunneling, dynamic port forwarding, encrypted traffic analysis, intrusion detection, Snort 3, network segmentation
+\end{IEEEkeywords}
+
+\section{Introduction}
+Network segmentation restricts lateral movement and enforces egress filtering across modern enterprise infrastructures. System administrators rely on Secure Shell (SSH) \cite{rfc4251} to manage hosts across trust boundaries, authenticating via public keys or X.509 certificates and encrypting all session payloads. While the SSH transport layer protects administrative credentials and commands from eavesdropping, its channel-multiplexing design natively supports forwarding arbitrary TCP streams over an established session.
+
+When abused by insiders or adversaries who have gained a foothold on a dual-homed jump host, SSH port forwarding circumvents perimeter firewalls and web proxies without installing third-party tunneling binaries. Specifically, local port forwarding (\texttt{ssh -L}) exposes restricted internal services—such as administrative web consoles or internal HTTP endpoints—to a client workstation; remote port forwarding (\texttt{ssh -R}) punches a reverse path from an internal network out to an external listener; and dynamic port forwarding (\texttt{ssh -D}) instantiates a local SOCKS4/SOCKS5 proxy that routes multi-destination traffic through the SSH server.
+
+Conventional Deep Packet Inspection (DPI) appliances verify that port~22 traffic conforms to the SSH banner and binary packet protocol, after which symmetric encryption (e.g., AES-GCM or ChaCha20-Poly1305) obscures all inner channel payloads. Consequently, perimeter sensors observe only an authenticated SSH connection. Blocking port~22 outright disrupts operations, whereas disabling TCP forwarding globally (\texttt{AllowTcpForwarding no}) is often bypassed via custom binaries, non-standard ports, or policy exceptions on bastion hosts.
+
+To address this visibility gap without decrypting payloads, network defenders must rely on transport-layer behavioral telemetry. Interactive administrative sessions exhibit human-paced keystroke pauses and small active payloads, whereas bulk file transfers (\texttt{scp}/\texttt{sftp}) produce sustained, high-throughput unidirectional flows over bounded durations. In contrast, tunneled HTTP sessions multiplexed inside SSH exhibit mid-sized encrypted payloads, elevated sub-10~ms intra-request burst ratios, and distinct directional byte asymmetry between forward and reverse forwarding modes.
+
+The primary contributions of this work are:
+\begin{enumerate}
+    \item A controlled experimental taxonomy and virtualized testbed modeling legitimate SSH operations alongside covert local (\texttt{-L}), remote (\texttt{-R}), and dynamic SOCKS5 (\texttt{-D}) port forwarding across segmented hosts (Section~III).
+    \item An empirical characterization of transport-layer flow features—including active payload distributions, mean inter-arrival time (IAT), sub-10~ms burst ratio, and client-to-server byte asymmetry—extracted from raw packet captures without payload decryption (Section~IV).
+    \item A hybrid detection architecture integrating custom Snort~3 inspection rules with a lightweight behavioral flow classifier, evaluated across baseline false-positive inflation and wire-level rate-threshold evasion (Section~V).
+\end{enumerate}
+
+\section{Background and Related Work}
+
+\subsection{SSH Protocol Architecture and Channel Multiplexing}
+The SSH protocol suite comprises three layers operating over TCP \cite{rfc4251}. The Transport Layer (\texttt{RFC 4253}) \cite{rfc4253} handles key exchange (e.g., Diffie-Hellman or ECDH), server host authentication, and symmetric confidentiality and integrity. The User Authentication Layer (\texttt{RFC 4252}) \cite{rfc4252} verifies client identity over the encrypted transport. Finally, the Connection Layer (\texttt{RFC 4254}) \cite{rfc4254} multiplexes multiple logical channels—such as interactive pseudo-terminals (\texttt{session}), direct TCP/IP streams (\texttt{direct-tcpip}), and forwarded remote listeners (\texttt{forwarded-tcpip})—over a single underlying TCP socket.
+
+\subsection{Binary Packet Framing and Padding Effects}
+Understanding how the SSH Transport Layer frames application data is essential for interpreting transport-layer metadata. Under \texttt{RFC 4253} \cite{rfc4253}, each binary packet consists of a 4-byte \texttt{packet\_length}, a 1-byte \texttt{padding\_length}, the variable-length \texttt{payload}, random \texttt{padding} (at least 4~bytes), and a 16-byte AEAD authentication tag. This framing introduces a distinct floor on observed TCP payload sizes: short control messages and single interactive keystrokes expand into 28-byte to 68-byte encrypted TCP segments under OpenSSH AEAD alignment. Conversely, when a tunneled HTTP request or response is transmitted over a \texttt{direct-tcpip} or \texttt{forwarded-tcpip} channel, the SSH daemon encapsulates multi-segment headers and bodies into tight sub-10~ms bursts. Fig.~\ref{fig:sequence} illustrates how multiplexed logical channels share a single encrypted TCP/22 stream while exposing distinct transport-layer metadata to a passive sensor.
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+    \draw[fill=navy!10, draw=navy, rounded corners=2pt] (0,4.6) rectangle (2.2,5.2);
+    \node[font=\sffamily\scriptsize\bfseries, text=navy] at (1.1,4.9) {Client-Host};
+
+    \draw[fill=tealc!10, draw=tealc, rounded corners=2pt] (4.3,4.6) rectangle (6.5,5.2);
+    \node[font=\sffamily\scriptsize\bfseries, text=tealc] at (5.4,4.9) {Server-Pivot};
+
+    \draw[fill=amberc!10, draw=amberc, rounded corners=2pt] (7.8,4.6) rectangle (10.0,5.2);
+    \node[font=\sffamily\scriptsize\bfseries, text=amberc] at (8.9,4.9) {Sensor-IDS};
+
+    \draw[slatec!60, dashed] (1.1,4.6) -- (1.1,0.1);
+    \draw[slatec!60, dashed] (5.4,4.6) -- (5.4,0.1);
+    \draw[slatec!60, dashed] (8.9,4.6) -- (8.9,0.1);
+
+    \draw[-{Stealth}, navy, thick] (1.1,4.0) -- (5.4,4.0);
+    \node[above, fill=white, inner sep=1pt] at (3.25,4.03) {1. SSH-2.0 Banner \& KEXINIT};
+    \draw[-{Stealth}, amberc, dashed] (5.4,4.0) -- (8.9,4.0);
+    \node[above, text=amberc, fill=white, inner sep=1pt] at (7.15,4.03) {Stage 1: Snort 3};
+
+    \draw[fill=lightbg, draw=slatec, rounded corners=2pt] (0.9,3.1) rectangle (5.6,3.6);
+    \node[font=\sffamily\scriptsize\bfseries, text=slatec] at (3.25,3.35) {Encrypted Transport (AES-GCM)};
+
+    \draw[-{Stealth}, tealc, thick] (1.1,2.45) -- (5.4,2.45);
+    \node[above, text=tealc, fill=white, inner sep=1pt] at (3.25,2.48) {2. Ch 0 (pty): 28--68B Keystrokes};
+
+    \draw[-{Stealth}, redc, thick] (1.1,1.65) -- (5.4,1.65);
+    \node[above, text=redc, font=\sffamily\scriptsize\bfseries, fill=white, inner sep=1pt] at (3.25,1.68) {3. Ch 1 (tcpip): Tunneled HTTP Req};
+
+    \draw[-{Stealth}, redc, thick] (5.4,0.85) -- (1.1,0.85);
+    \node[above, text=redc, font=\sffamily\scriptsize\bfseries, fill=white, inner sep=1pt] at (3.25,0.88) {4. Mid-Sized Burst ($<10$~ms IAT)};
+
+    \draw[fill=redc!8, draw=redc, rounded corners=2pt] (7.5,0.6) rectangle (10.3,2.3);
+    \node[font=\sffamily\scriptsize\bfseries, text=redc] at (8.9,1.95) {Stage 2: Flow IDS};
+    \node at (8.9,1.45) {$\mu_L, \sigma_L, R_{\text{burst}}$};
+    \node[font=\sffamily\scriptsize\bfseries, text=redc] at (8.9,0.95) {Alert: Tunnel!};
+\end{tikzpicture}%
+}
+\caption{SSH channel multiplexing and passive metadata mirroring sequence.}
+\label{fig:sequence}
+\end{figure}
+
+\subsection{Encrypted Traffic Fingerprinting and Tunnel Detection}
+Research in encrypted traffic analysis generally follows two directions: handshake fingerprinting and flow-based behavioral modeling. Handshake fingerprinting techniques such as HASSH \cite{hassh} extract unencrypted key-exchange algorithms, encryption ciphers, and MAC lists from the initial \texttt{SSH\_MSG\_KEXINIT} packet to identify specific client implementations. While effective at spotting unauthorized tools, HASSH cannot distinguish legitimate OpenSSH interactive usage from OpenSSH port forwarding because both emit identical handshake metadata. Similarly, TLS fingerprinting methods \cite{anderson2016} focus on client-hello parameters and cannot classify multiplexed inner channels.
+
+Flow-based traffic analysis overcomes handshake ambiguity by examining packet lengths, inter-arrival timing sequences, and directional byte patterns \cite{dusi2009}, \cite{wright2006}. Early work by Wright et al. \cite{wright2006} demonstrated that hidden Markov models could infer application protocols inside encrypted tunnels from packet sizes and timing alone. Dusi et al. \cite{dusi2009} introduced statistical fingerprinting specifically targeting HTTP-over-SSH tunnels using Gaussian mixture models, while subsequent studies applied time-related flow features to classify VPN and encrypted proxy traffic \cite{draper2016}, \cite{alshammari2011}, \cite{velan2015}. Table~\ref{tab:related_work} compares representative detection paradigms against the objectives of this study.
+
+\begin{table}[!htbp]
+\centering
+\caption{Comparison of SSH Tunnel Detection Paradigms}
+\label{tab:related_work}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}Xcccc@{}}
+\toprule
+\textbf{Approach} & \textbf{No DPI} & \textbf{-L/-R} & \textbf{-D} & \textbf{Low Cost} \\
+\midrule
+Port / Banner Filtering & No & No & No & Yes \\
+HASSH Fingerprinting \cite{hassh} & Yes & Partial & Partial & Yes \\
+Deep Learning Flow IDS \cite{draper2016} & Yes & Yes & Yes & No \\
+\textbf{Proposed Hybrid IDS} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Threat Model and Testbed Architecture}
+
+\begin{figure*}[!t]
+\centering
+\resizebox{0.92\textwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\footnotesize]
+    \draw[fill=lightbg, draw=slatec!50, rounded corners=4pt] (0,0) rectangle (16.8,5.8);
+    \node[anchor=west, font=\sffamily\footnotesize\bfseries, text=slatec] at (0.3,5.45) {ISOLATED VIRTUALBOX INTERNAL NETWORK (ssh-tunnel-lab : 192.168.60.0/24)};
+
+    \draw[fill=navy!8, draw=navy, thick, rounded corners=3pt] (0.4,2.65) rectangle (5.2,5.0);
+    \node[font=\sffamily\small\bfseries, text=navy] at (2.8,4.62) {Client-Host};
+    \node[font=\ttfamily\footnotesize] at (2.8,4.2) {192.168.60.10};
+    \node at (2.8,3.75) {S1: Shell \textbar{} S2: scp};
+    \node[text=amberc] at (2.8,3.33) {S3a/b: -L/-R \textbar{} S4: -D SOCKS};
+    \node[text=slatec] at (2.8,2.93) {Target: HTTP:8000 (-R)};
+
+    \draw[fill=tealc!8, draw=tealc, thick, rounded corners=3pt] (11.6,2.65) rectangle (16.4,5.0);
+    \node[font=\sffamily\small\bfseries, text=tealc] at (14.0,4.62) {Server-Pivot (Bastion)};
+    \node[font=\ttfamily\footnotesize] at (14.0,4.2) {192.168.60.20};
+    \node at (14.0,3.65) {OpenSSH Daemon (TCP/22)};
+    \node[text=slatec] at (14.0,3.12) {Internal Target: HTTP:8080};
+
+    \draw[{Stealth}-{Stealth}, navy, very thick] (5.2,3.82) -- (11.6,3.82);
+    \node[fill=white, draw=navy, rounded corners=2pt, font=\sffamily\footnotesize\bfseries, text=navy, inner sep=3pt] at (8.4,3.82) {Encrypted SSHv2 (AES-GCM)};
+
+    \draw[-{Stealth}, redc, thick, dashed] (8.4,3.52) -- (8.4,2.25);
+    \node[anchor=west, font=\sffamily\footnotesize\bfseries, text=redc] at (8.5,2.88) {Promiscuous Tap (SPAN)};
+
+    \draw[fill=amberc!8, draw=amberc, thick, rounded corners=3pt] (1.0,0.3) rectangle (15.8,2.25);
+    \node[anchor=west, font=\sffamily\footnotesize\bfseries, text=amberc] at (1.3,1.95) {Sensor-IDS (192.168.60.30) -- Passive Two-Stage Detection Engine};
+
+    \draw[fill=white, draw=amberc, rounded corners=2pt] (1.4,0.55) rectangle (5.7,1.65);
+    \node[font=\sffamily\footnotesize\bfseries] at (3.55,1.3) {Stage 1: Snort 3 IDS};
+    \node[text=slatec] at (3.55,0.85) {Port Evasion \& Burst Rules};
+
+    \draw[-{Stealth}, slatec, thick] (5.7,1.1) -- (6.4,1.1);
+
+    \draw[fill=white, draw=navy, rounded corners=2pt] (6.4,0.55) rectangle (11.4,1.65);
+    \node[font=\sffamily\footnotesize\bfseries] at (8.9,1.3) {Stage 2: Python Analyzer};
+    \node[text=slatec] at (8.9,0.85) {Scapy Features + Flow Rules};
+
+    \draw[-{Stealth}, slatec, thick] (11.4,1.1) -- (12.1,1.1);
+
+    \draw[fill=redc!8, draw=redc, rounded corners=2pt] (12.1,0.55) rectangle (15.4,1.65);
+    \node[font=\sffamily\footnotesize\bfseries, text=redc] at (13.75,1.3) {SOC Alert Output};
+    \node[text=redc!80!black] at (13.75,0.85) {Benign vs. Covert};
+\end{tikzpicture}%
+}
+\caption{Three-node virtualized lab topology and two-stage passive detection architecture on \texttt{ssh-tunnel-lab}.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Threat Model}
+We consider a segmented enterprise network divided into a user workstation zone, a restricted internal server zone, and a passive network monitoring plane. An adversary or unauthorized user holds valid SSH credentials to a bastion or dual-homed server (\texttt{Server-Pivot}) that can reach internal targets inaccessible from the workstation subnet. The adversary seeks to bypass firewall segmentation via local port forwarding (\texttt{-L}), remote port forwarding (\texttt{-R}), or dynamic SOCKS5 tunneling (\texttt{-D}) \cite{rfc1928}, potentially binding \texttt{sshd} to non-standard TCP ports or introducing randomized inter-request jitter to evade static rate-based IDS rules. We assume the defender cannot perform man-in-the-middle decryption and observes only mirrored packets traversing the segment boundary.
+
+\subsection{Single-Host Virtualized Testbed}
+To ensure reproducible packet captures isolated from external background noise, we constructed a three-node virtualized testbed on a single host using Oracle VirtualBox connected via an isolated internal network (\texttt{ssh-tunnel-lab}, \texttt{192.168.60.0/24}), as illustrated in Fig.~\ref{fig:architecture}. All three virtual machines run Ubuntu Server 24.04~LTS with static Netplan addressing and passwordless Ed25519 SSH authentication between \texttt{Client-Host} and \texttt{Server-Pivot}, while \texttt{Sensor-IDS} operates in VirtualBox Allow All promiscuous mode. Table~\ref{tab:testbed} details the hardware and software allocation of each virtual machine.
+
+\begin{table}[!htbp]
+\centering
+\caption{Virtualized Lab Topology and Node Specifications}
+\label{tab:testbed}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}l l >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Node} & \textbf{IP Address} & \textbf{Role \& Software Stack} \\
+\midrule
+Client-Host & 192.168.60.10 & 2 vCPU, 2 GB RAM; OpenSSH Client, \texttt{curl}, HTTP:8000 \\
+Server-Pivot & 192.168.60.20 & 2 vCPU, 2 GB RAM; \texttt{sshd}, HTTP:8080 \\
+Sensor-IDS & 192.168.60.30 & 2 vCPU, 4 GB RAM; Promiscuous, Snort 3, Scapy \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Feature Engineering and Detection Pipeline}
+
+\subsection{Transport-Layer Feature Extraction}
+For each captured bidirectional TCP/22 flow between \texttt{Client-Host} and \texttt{Server-Pivot}, the Python and Scapy analyzer (\texttt{extract\_features.py}) extracts five encryption-invariant metadata features directly from IP/TCP headers and packet timestamps:
+\begin{enumerate}
+    \item \textbf{Active Payload Size Distribution ($\mu_L, \sigma_L$):} Mean and sample standard deviation of non-zero TCP payload lengths ($L_i > 0$), excluding pure TCP acknowledgments from payload averages.
+    \item \textbf{Mean Inter-Arrival Time ($\mu_{\text{IAT}}$):} Average elapsed interval $\Delta t_i = t_i - t_{i-1}$ between consecutive sorted packet arrivals across the session.
+    \item \textbf{Sub-10~ms Burst Ratio ($R_{\text{burst}}$):} Fraction of consecutive packet arrivals separated by less than 10~ms, capturing tightly spaced request-response packet trains:
+    \begin{equation}
+        R_{\text{burst}} = \frac{1}{N - 1} \sum_{i=2}^{N} \mathbb{I}(\Delta t_i < 0.01\text{~s}).
+    \end{equation}
+    \item \textbf{Directional Byte Asymmetry ($R_{\text{byte}}$):} Ratio of total client-to-server payload bytes ($B_{C\rightarrow S}$) to server-to-client payload bytes ($B_{S\rightarrow C}$):
+    \begin{equation}
+        R_{\text{byte}} = \frac{B_{C\rightarrow S}}{B_{S\rightarrow C}}.
+    \end{equation}
+    \item \textbf{Session Volume and Persistence:} Total SSH packet count ($N$), total connection duration, and aggregate encrypted payload volume.
+\end{enumerate}
+
+\subsection{Two-Stage Hybrid Detection Architecture}
+Stage~1 executes three custom Snort~3 \cite{snort3} rules (compiled with \texttt{LibDAQ~3} and \texttt{pcap} support) on \texttt{Sensor-IDS}: \texttt{SID 1000001} flags cleartext \texttt{SSH-2.0-} banners on non-standard ports (\texttt{!22}), \texttt{SID 1000002} alerts on TCP SYN connection bursts exceeding 5~attempts per 60~seconds, and \texttt{SID 1000003} monitors established TCP/22 streams (\texttt{flow:established,no\_stream}) for sustained mid-sized wire packets (\texttt{dsize:120<>600}, threshold 30~packets per 60~seconds). Restricting \texttt{SID 1000003} via \texttt{no\_stream} ensures deterministic evaluation against raw wire segments rather than randomized TCP stream reassembly buffers. Flows passing Stage~1 are evaluated by Stage~2 (\texttt{classify\_tunnels.py}), where deterministic behavioral thresholds classify high-volume transfers ($\mu_L > 1000$~B and $R_{\text{burst}} > 0.90$) as \texttt{Legitimate\_SCP}, mid-sized bursty sessions ($80 \le \mu_L \le 1000$~B with $R_{\text{burst}} \ge 0.65$ or $\sigma_L \ge 200$~B) as \texttt{Covert\_SSH\_Tunnel}, and lower-payload interactive flows as \texttt{Legitimate\_Shell}.
+
+\section{Results and Discussion}
+
+\subsection{Empirical Traffic Characterization}
+We captured five isolated packet traces on \texttt{Sensor-IDS} covering two benign administrative baselines and three covert tunneling modalities: an interactive administrative shell running routine system commands (S1, 1,129~packets over 34.39~s), a 50~MB uncompressible \texttt{scp} file transfer (S2, 3,338~packets over 1.37~s), a local port forward relaying 30~HTTP requests at 2~s intervals (S3a, 380~packets over 180.72~s), a remote reverse forward relaying 30~HTTP requests back to \texttt{Client-Host} (S3b, 446~packets over 173.86~s), and a dynamic SOCKS5 proxy relaying 25~HTTP requests with randomized 1--5~s jitter (S4, 292~packets over 251.89~s). As summarized in Table~\ref{tab:features}, interactive shells (S1) produced the smallest active mean payload (59.4~B) and lowest burst ratio (58.4\%), whereas bulk \texttt{scp} transfers (S2) reached 99.7\% burstiness and extreme client-to-server asymmetry ($R_{\text{byte}} = 1082.14$), with VirtualBox paravirtualized segmentation offloading coalescing consecutive frames to a 24,369.3~B mean payload. Covert tunnels (S3a, S3b, and S4) occupied a distinct middle regime with mean payloads between 101.9 and 179.2~B and elevated burst ratios between 78.4\% and 82.3\%. Furthermore, directional byte asymmetry differentiated forward from reverse channels: local forwarding (S3a) and SOCKS5 proxying (S4) remained server-dominant ($R_{\text{byte}} = 0.79$), whereas remote reverse forwarding (S3b) inverted the byte flow above unity ($R_{\text{byte}} = 1.88$). Fig.~\ref{fig:payload_chart} contrasts $\mu_L$ and $\sigma_L$ across the interactive and tunneled profiles.
+
+\begin{table}[!htbp]
+\centering
+\caption{Empirical Flow Feature Comparison Across Scenarios}
+\label{tab:features}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}Xccccc@{}}
+\toprule
+\textbf{Scenario} & \textbf{$\mu_L$} & \textbf{$\sigma_L$} & \textbf{$\mu_{\text{IAT}}$} & \textbf{$R_{\text{burst}}$} & \textbf{$R_{\text{byte}}$} \\
+ & \textbf{(B)} & \textbf{(B)} & \textbf{(s)} & \textbf{(\%)} & \\
+\midrule
+S1: Interactive Shell & 59.4 & 222.6 & 0.0305 & 58.4 & 0.59 \\
+S2: Bulk \texttt{scp} & 24369.3 & 18853.5 & 0.0004 & 99.7 & 1082.14 \\
+S3a: Local (\texttt{-L}) & 101.9 & 169.9 & 0.4768 & 78.9 & 0.79 \\
+S3b: Remote (\texttt{-R}) & 179.2 & 291.7 & 0.3907 & 82.3 & 1.88 \\
+S4: SOCKS (\texttt{-D}) & 109.9 & 190.2 & 0.8656 & 78.4 & 0.79 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+    \draw[slatec, thick] (0.9,0) -- (8.8,0);
+    \draw[slatec, thick] (0.9,0) -- (0.9,3.2);
+    \foreach \y/\lbl in {0/0, 1/100, 2/200, 3/300} {
+        \draw[slatec!25] (0.9,\y) -- (8.8,\y);
+        \node[left, text=slatec] at (0.85,\y) {\lbl};
+    }
+    \node[rotate=90, font=\sffamily\scriptsize\bfseries] at (0.1,1.6) {Bytes (B)};
+
+    \fill[navy] (1.4,0) rectangle (2.0,0.59);
+    \node[above, text=navy] at (1.7,0.59) {59};
+    \fill[amberc] (2.1,0) rectangle (2.7,2.23);
+    \node[above, text=amberc] at (2.4,2.23) {223};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (2.05,-0.1) {S1: Shell};
+
+    \fill[navy] (3.3,0) rectangle (3.9,1.02);
+    \node[above, text=navy] at (3.6,1.02) {102};
+    \fill[amberc] (4.0,0) rectangle (4.6,1.70);
+    \node[above, text=amberc] at (4.3,1.70) {170};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (3.95,-0.1) {S3a: -L};
+
+    \fill[navy] (5.2,0) rectangle (5.8,1.79);
+    \node[above, text=navy] at (5.5,1.79) {179};
+    \fill[amberc] (5.9,0) rectangle (6.5,2.92);
+    \node[above, text=amberc] at (6.2,2.92) {292};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (5.85,-0.1) {S3b: -R};
+
+    \fill[navy] (7.1,0) rectangle (7.7,1.10);
+    \node[above, text=navy] at (7.4,1.10) {110};
+    \fill[amberc] (7.8,0) rectangle (8.4,1.90);
+    \node[above, text=amberc] at (8.1,1.90) {190};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (7.75,-0.1) {S4: -D};
+
+    \fill[navy] (2.0,-0.8) rectangle (2.3,-0.6);
+    \node[right] at (2.35,-0.7) {Mean ($\mu_L$)};
+    \fill[amberc] (4.8,-0.8) rectangle (5.1,-0.6);
+    \node[right] at (5.15,-0.7) {Std Dev ($\sigma_L$)};
+\end{tikzpicture}%
+}
+\caption{Comparative mean payload size ($\mu_L$) and standard deviation ($\sigma_L$) across interactive shell and covert tunnel scenarios (bulk \texttt{scp} S2 omitted off-scale at $\mu_L = 24{,}369$~B).}
+\label{fig:payload_chart}
+\end{figure}
+
+\subsection{Detection Performance and False-Positive Analysis}
+We replayed all five captures offline through Snort~3 (\texttt{-A alert\_fast}) against \texttt{local.rules} and evaluated the extracted flow dataset using \texttt{classify\_tunnels.py}. As shown in Table~\ref{tab:detection} and Fig.~\ref{fig:alert_chart}, relying solely on deterministic packet-level Snort~3 rule \texttt{SID 1000003} (\texttt{no\_stream}) failed across both benign and covert classes. First, server-to-client acknowledgment and control segments sized between 120 and 600~bytes during the 50~MB \texttt{scp} transfer triggered 83~false-positive alerts on S2 (50.0\% baseline FPR). Second, because individual HTTP requests in S3a, S3b, and S4 were paced across 173--252~seconds, none of the three covert tunnels accumulated 30~mid-sized wire packets within a single 60-second window, resulting in zero Snort~3 alerts (0.0\% Snort-only TPR). Integrating Stage~2 flow classification resolved both failure modes, identifying all three covert tunnels (100.0\% TPR) with zero false positives (0.0\% FPR) across the five testbed captures.
+
+\begin{table}[!htbp]
+\centering
+\caption{Detection Comparison Across Baseline and Covert Scenarios}
+\label{tab:detection}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}Xcccc@{}}
+\toprule
+\textbf{Scenario} & \textbf{Class} & \textbf{Snort 3} & \textbf{Flow IDS} & \textbf{Hybrid} \\
+\midrule
+S1: Interactive Shell & Benign & 0 (TN) & Shell (TN) & Benign \\
+S2: Bulk \texttt{scp} & Benign & 83 (FP) & SCP (TN) & Benign \\
+S3a: Local (\texttt{-L}) & Covert & 0 (FN) & Tunnel (TP) & Detected \\
+S3b: Remote (\texttt{-R}) & Covert & 0 (FN) & Tunnel (TP) & Detected \\
+S4: SOCKS (\texttt{-D}) & Covert & 0 (FN) & Tunnel (TP) & Detected \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+    \draw[slatec, thick] (0.9,0) -- (8.8,0);
+    \draw[slatec, thick] (0.9,0) -- (0.9,3.2);
+    \foreach \y/\lbl in {0/0, 1.5/50, 3.0/100} {
+        \draw[slatec!25] (0.9,\y) -- (8.8,\y);
+        \node[left, text=slatec] at (0.85,\y) {\lbl};
+    }
+    \node[rotate=90, font=\sffamily\scriptsize\bfseries] at (0.05,1.5) {Snort 3 Alerts};
+
+    \node[above, text=tealc, font=\sffamily\scriptsize\bfseries] at (1.7,0.08) {0};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (1.7,-0.1) {S1: Shell};
+
+    \fill[slatec!70] (2.8,0) rectangle (3.6,2.49);
+    \node[above, text=slatec, font=\sffamily\scriptsize\bfseries] at (3.2,2.51) {83};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (3.2,-0.1) {S2: scp};
+
+    \node[above, text=redc, font=\sffamily\scriptsize\bfseries] at (4.7,0.08) {0};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (4.7,-0.1) {S3a: -L};
+
+    \node[above, text=redc, font=\sffamily\scriptsize\bfseries] at (6.2,0.08) {0};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (6.2,-0.1) {S3b: -R};
+
+    \node[above, text=redc, font=\sffamily\scriptsize\bfseries] at (7.7,0.08) {0};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (7.7,-0.1) {S4: -D};
+
+    \fill[slatec!70] (1.2,-0.8) rectangle (1.5,-0.6);
+    \node[right] at (1.55,-0.7) {Benign (FP)};
+    \fill[tealc] (4.1,-0.8) rectangle (4.4,-0.6);
+    \node[right] at (4.45,-0.7) {Benign (TN)};
+    \fill[redc] (6.6,-0.8) rectangle (6.9,-0.6);
+    \node[right] at (6.95,-0.7) {Evaded (FN)};
+\end{tikzpicture}%
+}
+\caption{Deterministic Snort~3 (\texttt{SID 1000003}, \texttt{no\_stream}) wire-level alert counts across scenarios S1--S4.}
+\label{fig:alert_chart}
+\end{figure}
+
+\subsection{Burstiness Separation and Aggregate System Performance}
+Because Stage~2 evaluates whole-flow structural burstiness ($R_{\text{burst}}$) alongside mean active payload ($\mu_L$), it remains resilient to the paced and jittered request intervals that evaded Snort~3's 60-second packet counter. As shown in Fig.~\ref{fig:burst_chart}, all three covert tunneling modes cluster between 78.4\% and 82.3\% sub-10~ms burstiness—well above the 65\% cutoff and cleanly separated from interactive shell traffic (58.4\%)—while bulk \texttt{scp} (99.7\%) is filtered out by its extreme payload mean ($\mu_L > 1000$~B). Table~\ref{tab:comparison} summarizes aggregate testbed classification performance comparing standalone Snort~3 rules against the proposed hybrid architecture.
+
+\begin{table}[!htbp]
+\centering
+\caption{Aggregate Testbed Performance Across All Five Flows}
+\label{tab:comparison}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}Xcccc@{}}
+\toprule
+\textbf{Detection Pipeline} & \textbf{TP / FN} & \textbf{TN / FP} & \textbf{TPR} & \textbf{FPR} \\
+\midrule
+Snort 3 (\texttt{SID 1000003}) & 0 / 3 & 1 / 1 & 0.0\% & 50.0\% \\
+\textbf{Proposed Hybrid IDS} & \textbf{3 / 0} & \textbf{2 / 0} & \textbf{100.0\%} & \textbf{0.0\%} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+    \draw[slatec, thick] (0.9,0) -- (8.8,0);
+    \draw[slatec, thick] (0.9,0) -- (0.9,3.2);
+    \foreach \y/\lbl in {0/0\%, 1.5/50\%, 3.0/100\%} {
+        \draw[slatec!25] (0.9,\y) -- (8.8,\y);
+        \node[left, text=slatec] at (0.85,\y) {\lbl};
+    }
+    \node[rotate=90, font=\sffamily\scriptsize\bfseries] at (0.05,1.5) {Burst Ratio (\%)};
+
+    \draw[redc, very thick, dashed] (0.9,1.95) -- (8.8,1.95);
+
+    \fill[slatec!80] (1.3,0) rectangle (2.1,1.75);
+    \node[below=3pt, text=white, font=\sffamily\scriptsize\bfseries] at (1.7,1.75) {58.4\%};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (1.7,-0.1) {S1: Shell};
+
+    \fill[slatec!80] (2.8,0) rectangle (3.6,2.99);
+    \node[above, text=slatec, font=\sffamily\scriptsize\bfseries] at (3.2,3.01) {99.7\%};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (3.2,-0.1) {S2: scp};
+
+    \fill[tealc] (4.3,0) rectangle (5.1,2.37);
+    \node[above, text=tealc, font=\sffamily\scriptsize\bfseries] at (4.7,2.39) {78.9\%};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (4.7,-0.1) {S3a: -L};
+
+    \fill[tealc] (5.8,0) rectangle (6.6,2.47);
+    \node[above, text=tealc, font=\sffamily\scriptsize\bfseries] at (6.2,2.49) {82.3\%};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (6.2,-0.1) {S3b: -R};
+
+    \fill[tealc] (7.3,0) rectangle (8.1,2.35);
+    \node[above, text=tealc, font=\sffamily\scriptsize\bfseries] at (7.7,2.37) {78.4\%};
+    \node[below, font=\sffamily\scriptsize\bfseries] at (7.7,-0.1) {S4: -D};
+
+    \fill[slatec!80] (1.1,-0.8) rectangle (1.4,-0.6);
+    \node[right] at (1.45,-0.7) {Benign};
+    \fill[tealc] (3.3,-0.8) rectangle (3.6,-0.6);
+    \node[right] at (3.65,-0.7) {Covert Tunnel};
+    \draw[redc, very thick, dashed] (6.1,-0.7) -- (6.6,-0.7);
+    \node[right] at (6.65,-0.7) {65\% Cutoff};
+\end{tikzpicture}%
+}
+\caption{Measured sub-10~ms burst ratio ($R_{\text{burst}}$) across scenarios S1--S4 relative to the 65\% behavioral tunnel threshold.}
+\label{fig:burst_chart}
+\end{figure}
+
+\subsection{Limitations and Operational Countermeasures}
+Because this evaluation examines five controlled single-session captures in an isolated virtualized testbed, the 100.0\% TPR and 0.0\% FPR demonstrate structural separability under clean conditions rather than guaranteed accuracy across noisy multi-user enterprise links. Deterministic thresholds tuned on HTTP-over-SSH workloads should be recalibrated or paired with supervised classifiers when monitoring mixed sessions such as X11 forwarding or interactive terminal multiplexers, and NIC segmentation offloading (TSO/GSO/GRO/LRO) should be disabled consistently on production tap interfaces so bulk transfers preserve physical MTU framing. In production networks, behavioral IDS monitoring should be paired with preventative controls: enforcing \texttt{AllowTcpForwarding no} and \texttt{PermitTunnel no} in \texttt{sshd\_config} on non-bastion hosts, issuing short-lived OpenSSH user certificates that omit \texttt{permit-port-forwarding}, and applying micro-segmented egress ACLs on bastion subnets.
+
+\section{Conclusion}
+Covert SSH port forwarding (\texttt{-L}, \texttt{-R}, and \texttt{-D}) enables unauthorized traversal of segmented networks while hiding inner application payloads behind strong symmetric encryption. Our testbed evaluation demonstrates that wire-level Snort~3 rate rules alone generate 83~false-positive alerts on bulk \texttt{scp} transfers while failing to detect paced or jittered covert tunnels (0~alerts across \texttt{-L}, \texttt{-R}, and \texttt{-D}). By pairing Snort~3 with session-level transport metadata analysis—specifically active payload statistics, sub-10~ms burst ratio, and directional byte asymmetry—our hybrid framework accurately separated all three covert tunnel modes from benign administrative traffic without payload decryption. Future work will extend this evaluation to larger multi-session enterprise datasets, real-time sliding-window classification, and eBPF-based flow feature extraction at line rate.
+
+\begin{thebibliography}{13}
+\bibitem{rfc4251}
+T.~Ylonen and C.~Lonvick, ``The Secure Shell (SSH) Protocol Architecture,'' Internet Engineering Task Force (IETF), RFC~4251, Jan. 2006.
+
+\bibitem{rfc4253}
+T.~Ylonen and C.~Lonvick, ``The Secure Shell (SSH) Transport Layer Protocol,'' Internet Engineering Task Force (IETF), RFC~4253, Jan. 2006.
+
+\bibitem{rfc4252}
+T.~Ylonen and C.~Lonvick, ``The Secure Shell (SSH) Authentication Protocol,'' Internet Engineering Task Force (IETF), RFC~4252, Jan. 2006.
+
+\bibitem{rfc4254}
+T.~Ylonen and C.~Lonvick, ``The Secure Shell (SSH) Connection Protocol,'' Internet Engineering Task Force (IETF), RFC~4254, Jan. 2006.
+
+\bibitem{hassh}
+B.~Reidy, ``HASSH -- Profiling Method for SSH Clients and Servers,'' Salesforce Engineering, 2018.
+
+\bibitem{anderson2016}
+B.~Anderson and D.~McGrew, ``Identifying encrypted malware traffic with contextual flow data,'' in \emph{Proc. ACM Workshop on Artificial Intelligence and Security (AISec)}, 2016, pp.~35--46.
+
+\bibitem{dusi2009}
+M.~Dusi, M.~Crotti, F.~Gringoli, and L.~Salgarelli, ``Tunnel Hunter: Detecting application-layer tunnels with statistical fingerprinting of encrypted traffic,'' \emph{Computer Networks}, vol.~53, no.~1, pp.~81--97, Jan. 2009.
+
+\bibitem{wright2006}
+C.~V. Wright, F.~Monrose, and G.~M. Masson, ``On inferring application protocol behaviors in encrypted network traffic,'' \emph{Journal of Machine Learning Research}, vol.~7, pp.~2745--2769, Dec. 2006.
+
+\bibitem{draper2016}
+G.~Draper-Gil, A.~H. Lashkari, M.~S.~I. Mamun, and A.~A. Ghorbani, ``Characterization of encrypted and VPN traffic using time-related features,'' in \emph{Proc. 2nd Int. Conf. Information Systems Security and Privacy (ICISSP)}, 2016, pp.~407--414.
+
+\bibitem{alshammari2011}
+R.~Alshammari and A.~N. Zincir-Heywood, ``Can encrypted traffic be identified without port numbers, IP addresses and payload inspection?'' \emph{Computer Networks}, vol.~55, no.~6, pp.~1326--1350, Apr. 2011.
+
+\bibitem{velan2015}
+P.~Velan, M.~\v{C}erm\'{a}k, P.~\v{C}eleda, and M.~Dra\v{s}ar, ``A survey of methods for encrypted traffic classification and analysis,'' \emph{Int. J. Network Management}, vol.~25, no.~5, pp.~355--374, Sept. 2015.
+
+\bibitem{rfc1928}
+M.~Leech, M.~Ganis, Y.~Lee, R.~Kuris, D.~Koblas, and L.~Jones, ``SOCKS Protocol Version 5,'' Internet Engineering Task Force (IETF), RFC~1928, Mar. 1996.
+
+\bibitem{snort3}
+Cisco Systems, ``Snort 3 Network Intrusion Detection and Prevention System User Manual,'' 2024.
+\end{thebibliography}
+
+\end{document}
